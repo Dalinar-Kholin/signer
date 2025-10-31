@@ -1,69 +1,114 @@
 package main
 
 import (
-	"bytes"
-	"encoding/base64"
+	"crypto/ecdh"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
-	"github.com/gagliardetto/solana-go"
-	"github.com/gin-gonic/gin"
 	"log"
 	"os"
-)
+	"simpleSolanaSignerServer/commitment"
+	"simpleSolanaSignerServer/sign"
+	"simpleSolanaSignerServer/voting"
+	"time"
 
-var payer solana.PrivateKey
+	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gin-contrib/cors"
+
+	"github.com/gagliardetto/solana-go"
+	"github.com/gin-gonic/gin"
+)
 
 func main() {
 	r := gin.Default()
 
-	data, err := os.ReadFile("./keys.json")
+	k1, k2 := parseX25519()
+	fmt.Printf("k1:%x k2:%x\n", k1, k2)
+	commitment.SetKeys(k1, k2)
+
+	kpr, kpu := parseX25519()
+
+	message := "chgujjj w dupie chlupie"
+	cipher, err := commitment.EncryptECIES(kpu, []byte(message), []byte("nice"))
 	if err != nil {
 		panic(err)
 	}
-	var file JsonFile
-	err = json.NewDecoder(bytes.NewBuffer(data)).Decode(&file)
+	text, err := commitment.DecryptECIES(kpr, cipher, []byte("nice"))
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("file content := %v", file)
 
-	payer := loadPrivateKeyFromJSON("./signer.json")
+	fmt.Printf("odszyfrowany text := %s\n", text)
 
-	r.POST("/sign", func(c *gin.Context) {
-		var signRequestData SignRequestData
-		decoder := json.NewDecoder(c.Request.Body)
-		err := decoder.Decode(&signRequestData)
-		if err != nil {
-			c.JSON(200, gin.H{
-				"error": "bad Request Body",
-			})
-			return
-		}
-		// chcemy sprawdzic czy podpis jest poprawny --> dane są podpisane elektoronicznie przez użytkownika
+	signEndpoint := sign.SignEndpoint{
+		PayerKey: loadPrivateKeyFromJSON("./signer.json"),
+	}
+	payer := WalletFromPrivateKey(signEndpoint.PayerKey)
+	if err != nil {
+		panic(err)
+	}
 
-		// chcemy sprawdzić czy osoba podpisująca jest uprawniona do głosowania
+	commitment.Payer = payer
 
-		// done nie musimy sprawdzać czy podpis transakcji jest poprawny bo jeżeli nie jest to walidatorzy nie przepuszczą transakcji
+	client := rpc.New("http://127.0.0.1:8899")
+	commitment.Client = client
 
-		// chcemy sprawdzić czy sama transakcja jest poprawna - address konta, instrukcja itd
+	r.Use(cors.New(cors.Config{
+		AllowAllOrigins:  true, // uwaga: nie z credentials
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowHeaders:     []string{"*"},
+		ExposeHeaders:    []string{"Content-Length", "Content-Type"},
+		MaxAge:           12 * time.Hour,
+		AllowCredentials: false,
+	}))
 
-		// symulowanie transakcji aby sprawdzić czy instrukcje sa poprawne aby nie podpisywać transakcji która i tak sie wysypie
-		tx, err := solana.TransactionFromBase64(signRequestData.Transaction)
-		if err != nil {
-			log.Fatal(err)
-		}
+	voting.CreatePackages()
 
-		_, _ = tx.PartialSign(func(pub solana.PublicKey) *solana.PrivateKey {
+	r.POST("/sign", signEndpoint.Sign)
+	r.POST("/getPackage", voting.GetVotingPack)
 
-			return payer
-		})
-		res, _ := tx.MarshalBinary()
-		c.JSON(
-			200, gin.H{"transaction": base64.URLEncoding.EncodeToString(res)},
-		)
-	})
+	oblivious := voting.ObliviousTransfer{
+		ObliviousMapper: make(map[string]string),
+	}
+	r.GET("/getAuthCode", oblivious.GetAuthCodeStartProtocol)
 
 	_ = r.Run(":8080")
+
+}
+
+func mustReadFile(p string) []byte {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func parseX25519() (*ecdh.PrivateKey, *ecdh.PublicKey) {
+	// --- PRIVATE ---
+	privPem := mustReadFile("x25519_sk.pem")
+	block, _ := pem.Decode(privPem)
+	if block == nil || block.Type != "PRIVATE KEY" {
+		panic("bad PKCS#8 PEM")
+	}
+	keyAny, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		panic(err)
+	}
+
+	// --- PUBLIC ---
+	pubPem := mustReadFile("x25519_pk.pem")
+	pb, _ := pem.Decode(pubPem)
+	if pb == nil || pb.Type != "PUBLIC KEY" {
+		panic("bad PKIX PEM")
+	}
+	pubAny, err := x509.ParsePKIXPublicKey(pb.Bytes)
+	if err != nil {
+		panic(err)
+	}
+
+	return keyAny.(*ecdh.PrivateKey), pubAny.(*ecdh.PublicKey)
 }
 
 func loadPrivateKeyFromJSON(path string) *solana.PrivateKey {
@@ -79,23 +124,12 @@ func loadPrivateKeyFromJSON(path string) *solana.PrivateKey {
 
 	// 64 bajty: 32 sekret + 32 public
 	pk := solana.PrivateKey(nums)
-	fmt.Printf("publicKey := %v", pk.PublicKey())
 	if len(pk) != 64 {
 		log.Fatalf("unexpected key length: %d", len(pk))
 	}
 	return &pk
 }
 
-func validateSignature() (res bool) {
-	// todo check if signature is proper
-	return
-}
-
-type SignRequestData struct {
-	Transaction string `json:"transaction"`
-	Signature   string `json:"signature"`
-}
-
-type JsonFile struct {
-	PrivateKey string `json:"privateKey"`
+func WalletFromPrivateKey(pk *solana.PrivateKey) *solana.Wallet {
+	return &solana.Wallet{PrivateKey: *pk}
 }
